@@ -15,7 +15,7 @@ An animated clock face viewed top-down, as if looking into the top of a sand dia
 
 - **assets/timeslipping.jpeg** (user sketch/mockup): a round white clock face on a starfield. Numerals are stretched into long spiral streaks toward a dark central void. A fixed outer rim with tick marks. Two pen-sketched arms reach out from the center, one up-left (about the 10 position) and one right (about the 3 position), hands splayed.
   - Takeaways: static rim, moving interior; numerals streak (elongate along velocity) as they approach the center; light sand with near-black numeral grains; the center darkens to read as a void; the arms pivot from the center like clock hands.
-- **Two hourglass photos** (the same image twice): a small wood-and-brass hourglass with tan sand on grass. Used only as a shape/material reference for a possible later full-hourglass version.
+- **assets/sand-dial-reference.jpeg** (hourglass photo): a small wood-and-brass hourglass with tan sand on grass. Used only as a shape/material reference for a possible later full-hourglass version.
 
 ## 3. Art direction decisions
 
