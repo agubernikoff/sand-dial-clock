@@ -1,0 +1,1272 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sand Dial Clock: prototype</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #04060d;
+        overflow: hidden;
+      }
+      canvas {
+        display: block;
+      }
+      #hint {
+        position: fixed;
+        left: 12px;
+        bottom: 10px;
+        color: #7d88a8;
+        opacity: 0.7;
+        font:
+          12px/1.4 system-ui,
+          sans-serif;
+        pointer-events: none;
+      }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+          "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.19.2/dist/lil-gui.esm.min.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <div id="hint">G: toggle controls</div>
+    <script type="module">
+      import * as THREE from "three";
+      import GUI from "lil-gui";
+
+      // ---------------------------------------------------------------------------
+      // Parameters. Every timeline boundary is a live parameter (spec section 4).
+      // URL options: ?grains=N  ?t=SECONDS (freeze phase)  ?clean (hide UI)
+      // ---------------------------------------------------------------------------
+      const qs = new URLSearchParams(location.search);
+      const isMobile =
+        matchMedia("(pointer: coarse)").matches ||
+        Math.min(screen.width, screen.height) < 700;
+      const GRAINS = Math.min(
+        2_000_000,
+        Math.max(
+          1000,
+          parseInt(qs.get("grains"), 10) || (isMobile ? 100_000 : 300_000),
+        ),
+      );
+
+      const SAND_R = 0.87; // radius of the sand surface; rim outer edge is 1.0
+
+      const P = {
+        // timeline, seconds within the minute
+        popStart: 1,
+        popEnd: 2.9,
+        drainStart: 3,
+        drainEnd: 50,
+        flushEnd: 57,
+        dropStart: 51,
+        refillStart: 58,
+        // hands finish sinking exactly when the last sand reaches the drain (flushEnd)
+        // flow
+        outerBand: 0.62, // normalized radius where the final flush band (with numerals) starts
+        waveCurve: 1.0, // shape of the outward drain wave over drainStart..drainEnd
+        jitter: 1.2, // random spread of release times (s)
+        frontWobble: 0.7, // non-circular drain front (s)
+        travel: 1.5, // seconds for a grain to spiral into the drain (scaled by radius)
+        swirl: 1.4, // spiral tightness
+        creep: 0.35, // pre-release twist (rad) as the front approaches
+        creepTime: 5, // seconds of pre-release twist
+        // numerals
+        numSize: 0.26, // numeral height (world units; sand radius is 0.87)
+        numRadius: 0.725, // radius numerals are centered on
+        // look
+        grainScale: 1.0,
+        streak: 0.05,
+        centerDark: 0.1,
+        falloff: 0.8,
+        sand: "#ebe7df",
+        ink: "#161413",
+        // hands
+        // fully extended fingertip reach, as a fraction of the distance to the rim (sand edge)
+        hourReach: 0.8,
+        minuteReach: 0.99,
+        sway: 0.00625,
+        minuteSnap: true, // minute hand points at the whole minute instead of creeping with the seconds
+        dropEase: 5.0, // ease-in power for the sink (2 = same acceleration as the grains)
+        // finger struggle (grip/release cycles from landing at popEnd until struggleEnd)
+        struggleCycles: 10, // cycle lengths shrink N, N-1, ..., 1
+        struggleEnd: 55, // grip locks here and holds through the drop
+        gripTime: 0.44, // seconds to curl into the grip (slower than the stretch: resistance)
+        gripLead: 0.37, // first grip starts this far through the pop (0.37 = the instant the arm first reaches full length)
+        stretchTime: 0.3, // seconds to snap back open and reach out (quick)
+        minHold: 0.1, // shortest hold (s); short cycles speed up grip/stretch to keep it
+        // how much the forearm shortens while holding (fraction of arm length; pivot stays put).
+        // Grows evenly from the first cycle to the last for mounting desperation.
+        slipFirst: 0.03,
+        slipLast: 0.12,
+        // staggered finale right after the last cycle (from struggleEnd): two overlapped
+        // rounds (scratch, then grab-and-hold). In each, the hour hand trails the minute
+        // hand slightly: minute reach, hour reach, minute grip, hour grip.
+        finale: true,
+        finaleLag: 0.05, // hour hand trails the minute hand by this much (s)
+        finaleRoundGap: 0.42, // time between the starts of consecutive rounds (s)
+        finaleOpen: 0.08, // snap open + lunge to full reach
+        finaleClench: 0.14, // clench
+        finaleDragTime: 0.18, // scratch: drag inward while clenched
+        finaleDrag: 0.08, // scratch: how far it drags in (fraction of arm length)
+        handsDisturb: false, // off until the real hands exist
+        popDisturb: 1.0,
+        hangDisturb: 0.25,
+        dropDisturb: 1.0,
+        disturbRadius: 0.07,
+        // fingertip drag: grains near a gripping fingertip get dragged along with it
+        drag: true,
+        dragThumb: true, // the thumb tip drags sand too
+        dragRadius: 0.012, // reach of a fingertip into the sand (world units; grain spacing is ~0.003)
+        dragStrength: 1.0, // 1 = grains right under the tip move fully with it
+        // clock
+        mode: qs.has("t") ? "scrub" : "live",
+        scrub: parseFloat(qs.get("t")) || 0,
+        speed: 4,
+      };
+      const view = { phase: 0 };
+
+      // ---------------------------------------------------------------------------
+      // Renderer, camera (top-down orthographic)
+      // ---------------------------------------------------------------------------
+      const renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+      document.body.appendChild(renderer.domElement);
+      const scene = new THREE.Scene();
+      const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, -10, 10);
+
+      const noDepth = { depthTest: false, depthWrite: false };
+
+      // ---------------------------------------------------------------------------
+      // Starfield background
+      // ---------------------------------------------------------------------------
+      const starsMat = new THREE.ShaderMaterial({
+        ...noDepth,
+        uniforms: {
+          uRes: { value: new THREE.Vector2(1, 1) },
+          uTime: { value: 0 },
+        },
+        vertexShader: /* glsl */ `
+    void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+        fragmentShader: /* glsl */ `
+    uniform vec2 uRes; uniform float uTime;
+    float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+    float noise(vec2 p) {
+      vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+    }
+    float fbm(vec2 p) { float v = 0.0, a = 0.5; for (int i = 0; i < 5; i++) { v += a * noise(p); p *= 2.03; a *= 0.5; } return v; }
+    void main() {
+      vec2 p = (gl_FragCoord.xy - 0.5 * uRes) / uRes.y;
+      float n = fbm(p * 2.2 + vec2(3.1, 7.4));
+      float n2 = fbm(p * 5.0 - n * 1.5);
+      float cloud = smoothstep(0.45, 0.9, n * 0.6 + n2 * 0.55);
+      vec3 col = vec3(0.012, 0.016, 0.04) + vec3(0.06, 0.12, 0.34) * cloud;
+      vec2 cell = floor(gl_FragCoord.xy / 3.0);
+      float h = hash(cell);
+      float thresh = mix(0.992, 0.96, cloud);
+      if (h > thresh) {
+        vec2 off = vec2(hash(cell + 7.1), hash(cell + 3.3)) * 3.0;
+        float d = length(gl_FragCoord.xy - cell * 3.0 - off);
+        float tw = 0.7 + 0.3 * sin(uTime * (1.0 + 3.0 * h) + h * 50.0);
+        col += vec3(0.75, 0.82, 1.0) * smoothstep(1.4, 0.0, d) * tw * (h - thresh) / (1.0 - thresh) * 1.6;
+      }
+      gl_FragColor = vec4(col, 1.0);
+    }`,
+      });
+      const stars = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), starsMat);
+      stars.frustumCulled = false;
+      stars.renderOrder = -10;
+      scene.add(stars);
+
+      // ---------------------------------------------------------------------------
+      // Drain void under the sand (revealed as the sand flushes)
+      // ---------------------------------------------------------------------------
+      const voidMesh = new THREE.Mesh(
+        new THREE.CircleGeometry(SAND_R + 0.005, 160),
+        new THREE.ShaderMaterial({
+          ...noDepth,
+          uniforms: { uR: { value: SAND_R } },
+          vertexShader: /* glsl */ `
+      varying vec2 vP;
+      void main() { vP = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+          fragmentShader: /* glsl */ `
+      uniform float uR; varying vec2 vP;
+      void main() {
+        float r = length(vP) / uR;
+        gl_FragColor = vec4(vec3(0.3) * pow(smoothstep(0.0, 1.0, r), 1.6), 1.0);
+      }`,
+        }),
+      );
+      voidMesh.renderOrder = -5;
+      scene.add(voidMesh);
+
+      // ---------------------------------------------------------------------------
+      // Sand grains: home layout on the CPU, motion as a pure function of
+      // (home, phase) in the vertex shader (spec section 5).
+      // ---------------------------------------------------------------------------
+      function numeralMask(size) {
+        const c = document.createElement("canvas");
+        c.width = c.height = size;
+        const g = c.getContext("2d");
+        const px = (P.numSize / (2 * SAND_R)) * size;
+        const radPx = ((P.numRadius / SAND_R) * size) / 2;
+        g.fillStyle = "#000";
+        g.font = `900 ${px}px "Helvetica Neue", Helvetica, Arial, sans-serif`;
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        for (let n = 1; n <= 12; n++) {
+          const a = (n / 12) * Math.PI * 2;
+          g.fillText(
+            String(n),
+            size / 2 + Math.sin(a) * radPx,
+            size / 2 - Math.cos(a) * radPx + px * 0.04,
+          );
+        }
+        return g.getImageData(0, 0, size, size).data;
+      }
+
+      const MASK = 1024;
+      const maskIndex = (x, y) => {
+        const px = Math.min(
+          MASK - 1,
+          Math.max(0, Math.floor(((x / SAND_R) * 0.5 + 0.5) * MASK)),
+        );
+        const py = Math.min(
+          MASK - 1,
+          Math.max(0, Math.floor((0.5 - (y / SAND_R) * 0.5) * MASK)),
+        );
+        return (py * MASK + px) * 4 + 3;
+      };
+
+      // Tint grains that sit under a numeral (re-run when numeral size/radius change).
+      function computeInk(grain, ink) {
+        const mask = numeralMask(MASK);
+        for (let i = 0; i < ink.length; i++) {
+          const r = grain[i * 4] * SAND_R,
+            th = grain[i * 4 + 1];
+          ink[i] = mask[maskIndex(r * Math.cos(th), r * Math.sin(th))] / 255;
+        }
+      }
+
+      function buildGrains(N) {
+        const grain = new Float32Array(N * 4);
+        const ink = new Float32Array(N);
+        const GA = Math.PI * (3 - Math.sqrt(5)); // golden angle: even coverage
+        const spacing = Math.sqrt((Math.PI * SAND_R * SAND_R) / N);
+        for (let i = 0; i < N; i++) {
+          const rr = SAND_R * Math.sqrt((i + 0.5) / N);
+          const th = i * GA;
+          let x = rr * Math.cos(th) + (Math.random() - 0.5) * spacing * 0.6;
+          let y = rr * Math.sin(th) + (Math.random() - 0.5) * spacing * 0.6;
+          let r = Math.hypot(x, y);
+          if (r > SAND_R) {
+            x *= SAND_R / r;
+            y *= SAND_R / r;
+            r = SAND_R;
+          }
+          grain[i * 4] = r / SAND_R;
+          grain[i * 4 + 1] = Math.atan2(y, x);
+          grain[i * 4 + 2] = Math.random();
+          grain[i * 4 + 3] = Math.random();
+        }
+        computeInk(grain, ink);
+        return { grain, ink, spacing };
+      }
+
+      const built = buildGrains(GRAINS);
+      const quad = new THREE.PlaneGeometry(1, 1);
+      const grainGeo = new THREE.InstancedBufferGeometry();
+      grainGeo.index = quad.index;
+      grainGeo.setAttribute("position", quad.getAttribute("position"));
+      grainGeo.setAttribute(
+        "aGrain",
+        new THREE.InstancedBufferAttribute(built.grain, 4),
+      );
+      grainGeo.setAttribute(
+        "aInk",
+        new THREE.InstancedBufferAttribute(built.ink, 1),
+      );
+      grainGeo.instanceCount = GRAINS;
+
+      const U = (v) => ({ value: v });
+      const grainUniforms = {
+        uT: U(0),
+        uDt: U(1 / 30),
+        uSandR: U(SAND_R),
+        uDrainStart: U(0),
+        uDrainEnd: U(0),
+        uFlushEnd: U(0),
+        uRefillStart: U(0),
+        uOuterBand: U(0),
+        uWaveCurve: U(1),
+        uJitter: U(0),
+        uWobble: U(0),
+        uTravel: U(1),
+        uSwirl: U(1),
+        uCreep: U(0),
+        uCreepTime: U(1),
+        uGrainSize: U(0),
+        uStreak: U(0),
+        uCenterDark: U(0),
+        uFalloff: U(1),
+        uSand: U(new THREE.Vector3()),
+        uInk: U(new THREE.Vector3()),
+        uTip0: U(new THREE.Vector2()),
+        uTip1: U(new THREE.Vector2()),
+        uDist0: U(0),
+        uDist1: U(0),
+        uDistRad: U(0.07),
+        uDisp: U(null), // fingertip drag displacement map (set once it exists)
+        uDispPrev: U(null), // last frame's map, for drag streaking
+        uDispOn: U(0),
+        uDispInvDt: U(0),
+      };
+
+      const grainMat = new THREE.ShaderMaterial({
+        ...noDepth,
+        uniforms: grainUniforms,
+        vertexShader: /* glsl */ `
+    attribute vec4 aGrain;   // home radius (0..1), home angle, rand, rand
+    attribute float aInk;    // 1 = numeral grain
+    uniform float uT, uDt, uSandR;
+    uniform float uDrainStart, uDrainEnd, uFlushEnd, uRefillStart;
+    uniform float uOuterBand, uWaveCurve, uJitter, uWobble, uTravel, uSwirl, uCreep, uCreepTime;
+    uniform float uGrainSize, uStreak, uCenterDark, uFalloff;
+    uniform vec3 uSand, uInk;
+    uniform vec2 uTip0, uTip1;
+    uniform float uDist0, uDist1, uDistRad;
+    uniform sampler2D uDisp, uDispPrev;
+    uniform float uDispOn, uDispInvDt;
+    varying vec2 vLocal;
+    varying vec3 vColor;
+
+    const float EPS = 0.03;
+
+    float travelTime(float r0n, float s2) { return uTravel * (0.35 + r0n) * (0.85 + 0.3 * s2); }
+
+    // When the drain front reaches this grain. Inner disc drains as an outward
+    // wave over drainStart..drainEnd; the outer band (numerals) flushes last.
+    float releaseTime(float r0n, float th, float s1, float trav) {
+      float hi = max(uFlushEnd - trav, uDrainStart);
+      float rel = r0n < uOuterBand
+        ? mix(uDrainStart, uDrainEnd, pow(r0n / uOuterBand, uWaveCurve))
+        : mix(uDrainEnd, hi, (r0n - uOuterBand) / (1.0 - uOuterBand));
+      rel += (s1 - 0.5) * uJitter + uWobble * sin(3.0 * th + 9.0 * r0n);
+      return max(min(rel, hi), uDrainStart);
+    }
+
+    vec2 grainPos(float t, float r0n, float th0, float s1, float s2, out float alive) {
+      float r0 = r0n * uSandR;
+      float trav = travelTime(r0n, s2);
+      float rel = releaseTime(r0n, th0, s1, trav);
+      float creepTh = uCreep * (1.0 - 0.5 * r0n);
+      float rs = r0 * 0.96;
+      float r = r0, th = th0;
+      alive = 1.0;
+      if (t >= uRefillStart) {
+        // respawn at home, pouring in from the rim toward the center
+        float span = max(60.0 - uRefillStart - 0.45, 0.0);
+        float st = uRefillStart + (0.7 * (1.0 - r0n) + 0.3 * s2) * span;
+        alive = smoothstep(st, st + 0.45, t);
+      } else if (t < rel) {
+        float pre = smoothstep(max(rel - uCreepTime, 0.0), rel, t);
+        pre *= pre;
+        th += pre * creepTh;
+        r = mix(r0, rs, pre);
+      } else {
+        float u = (t - rel) / trav;
+        if (u >= 1.0) { alive = 0.0; r = 0.0; }
+        else {
+          r = rs * (1.0 - u * u);                                   // accelerating inward pull
+          th += creepTh + uSwirl * (log(rs + EPS) - log(r + EPS));  // spins faster near the drain
+          alive = smoothstep(0.0, 0.06, r);
+        }
+      }
+      return vec2(cos(th), sin(th)) * r;
+    }
+
+    vec2 pushFrom(vec2 p, vec2 tip, float strength) {
+      vec2 d = p - tip;
+      float dd = length(d);
+      return d / max(dd, 1e-4) * strength * uDistRad * exp(-dd * dd / (uDistRad * uDistRad));
+    }
+
+    void main() {
+      float r0n = aGrain.x, th0 = aGrain.y, s1 = aGrain.z, s2 = aGrain.w;
+      float a1, a0;
+      vec2 p1 = grainPos(uT, r0n, th0, s1, s2, a1);
+      vec2 p0 = grainPos(uT - uDt, r0n, th0, s1, s2, a0);
+      vec2 vel = (p1 - p0) / uDt;
+
+      p1 += pushFrom(p1, uTip0, uDist0) + pushFrom(p1, uTip1, uDist1);
+
+      // fingertip drag: displacement is stored per grain (indexed by its home position),
+      // so dragged grains keep their warp and carry it into the drain, shrinking with
+      // their radius as they spiral in. The change since last frame counts as velocity,
+      // so dragged grains streak just like grains being sucked into the drain.
+      if (uDispOn > 0.5) {
+        vec2 huv = vec2(cos(th0), sin(th0)) * r0n * 0.5 + 0.5;
+        vec2 D = texture2D(uDisp, huv).rg;
+        vec2 Dp = texture2D(uDispPrev, huv).rg;
+        float carry = clamp(length(p1) / max(r0n * uSandR * 0.96, 1e-4), 0.0, 1.0);
+        p1 += D * carry;
+        vel += (D - Dp) * carry * uDispInvDt;
+      }
+
+      // elongate along velocity: streaks come for free near the drain
+      float speed = length(vel);
+      vec2 dir = speed > 1e-4 ? vel / speed : vec2(1.0, 0.0);
+      vec2 perp = vec2(-dir.y, dir.x);
+      float size = uGrainSize * (0.8 + 0.4 * s2) * a1;
+      float len = size + min(speed * uStreak, 0.08) * a1;
+      vec2 world = p1 + dir * position.x * len + perp * position.y * size;
+      vLocal = position.xy * 2.0;
+
+      float rn = length(p1) / uSandR;
+      float shade = mix(uCenterDark, 1.0, smoothstep(0.0, uFalloff, rn));
+      vColor = mix(uSand, uInk, aInk) * (0.93 + 0.14 * s1) * shade;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(world, 0.0, 1.0);
+    }`,
+        fragmentShader: /* glsl */ `
+    varying vec2 vLocal;
+    varying vec3 vColor;
+    void main() {
+      float d = dot(vLocal, vLocal);
+      if (d > 1.0) discard;
+      gl_FragColor = vec4(vColor * (1.0 - 0.15 * d), 1.0);
+    }`,
+      });
+      const grains = new THREE.Mesh(grainGeo, grainMat);
+      grains.frustumCulled = false;
+      scene.add(grains);
+
+      // ---------------------------------------------------------------------------
+      // Static rim and ticks (container; drawn over the sand edge)
+      // ---------------------------------------------------------------------------
+      function ring(g, c, r0, r1, style) {
+        g.beginPath();
+        g.arc(c, c, r1, 0, Math.PI * 2);
+        g.arc(c, c, r0, 0, Math.PI * 2, true);
+        g.fillStyle = style;
+        g.fill();
+      }
+      function makeRimTexture() {
+        const S = 2048,
+          c = S / 2,
+          k = S / 2;
+        const cv = document.createElement("canvas");
+        cv.width = cv.height = S;
+        const g = cv.getContext("2d");
+        const lip = g.createRadialGradient(c, c, 0.79 * k, c, c, 0.872 * k);
+        lip.addColorStop(0, "rgba(0,0,0,0)");
+        lip.addColorStop(1, "rgba(0,0,0,0.3)");
+        ring(g, c, 0.79 * k, 0.872 * k, lip);
+        ring(g, c, 0.868 * k, 0.966 * k, "#ece8e1");
+        g.strokeStyle = "#2a2526";
+        g.lineCap = "butt";
+        for (let i = 0; i < 60; i++) {
+          const a = (i / 60) * Math.PI * 2;
+          const long = i % 5 === 0;
+          const r1 = (long ? 0.874 : 0.888) * k,
+            r2 = 0.957 * k;
+          g.lineWidth = (long ? 0.016 : 0.01) * k;
+          g.beginPath();
+          g.moveTo(c + Math.sin(a) * r1, c - Math.cos(a) * r1);
+          g.lineTo(c + Math.sin(a) * r2, c - Math.cos(a) * r2);
+          g.stroke();
+        }
+        ring(g, c, 0.964 * k, 1.0 * k, "#3a3436");
+        const tex = new THREE.CanvasTexture(cv);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        return tex;
+      }
+      const rim = new THREE.Mesh(
+        new THREE.PlaneGeometry(2, 2),
+        new THREE.MeshBasicMaterial({
+          ...noDepth,
+          map: makeRimTexture(),
+          transparent: true,
+        }),
+      );
+      rim.renderOrder = 5;
+      scene.add(rim);
+
+      // ---------------------------------------------------------------------------
+      // Placeholder hands: sketchy arm + splayed hand drawn to a canvas, pivoting
+      // at the drain like clock hands. Replace with the user's cutouts in step 3.
+      // ---------------------------------------------------------------------------
+      const PALM_U = 0.75; // palm center as a fraction of arm length
+
+      // Builds one mirror image of an arm. Returns its texture and a draw(curl) that
+      // redraws the fingers anywhere from fully straight (curl 0) to the full grip (curl 1).
+      function makeArm(flip, seed) {
+        const W = 1024,
+          H = 256,
+          cy = H / 2,
+          wrist = 680;
+        const cv = document.createElement("canvas");
+        cv.width = W;
+        cv.height = H;
+        const g = cv.getContext("2d");
+        let s = seed;
+        const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+        const fy = (y) => cy + (flip ? -y : y);
+
+        const top = [],
+          bot = [];
+        for (let i = 0; i <= 24; i++) {
+          const x = (i / 24) * wrist,
+            k = x / wrist;
+          const w = 3 + 28 * k * k + 6 * k;
+          const wob = Math.sin(k * 5 + seed) * 3;
+          top.push([x, fy(wob - w / 2)]);
+          bot.push([x, fy(wob + w / 2)]);
+        }
+        const palm = { x: wrist + 62, y: fy(4), rx: 64, ry: 46 };
+
+        // Clawed, gripping hand (see assets/hands-correction-reference.png): the four
+        // fingers arc and hook back toward the thumb side, and the thumb curls toward
+        // the fingers. Defined for the unflipped hand (thumb on the -y side); `fy`
+        // mirrors it. `dir` is the starting direction, `curl` the total turn (rad) at full grip.
+        const SEGS = 10;
+        const MIDDLE_LEN = 128;
+        let wsum = 0;
+        for (let i = 1; i <= SEGS; i++) wsum += i;
+        const fingerDefs = [
+          // `a` = where the finger leaves the palm edge (0 = straight ahead, -pi/2 = thumb side).
+          // Thumb sits back near the wrist; the four fingers are spaced along the
+          // outer curve, with the pinky out at the far edge.
+          // len is a ratio of the middle finger (MIDDLE_LEN px)
+          { a: 1.28, dir: 0.75, len: 0.7, w: 15, curl: -2.0 }, // pinky
+          { a: 0.45, dir: 0.35, len: 0.95, w: 17, curl: -1.85 }, // ring
+          // middle: exactly on the arm's axis so, straightened, it points at the time
+          {
+            base: [palm.x + palm.rx * 0.75, 0],
+            dir: 0,
+            aim: true,
+            len: 1.0,
+            w: 18,
+            curl: -1.7,
+          },
+          { a: -0.75, dir: -0.45, len: 0.9, w: 17, curl: -1.55 }, // index (pointer)
+          // thumb: base pinned near the wrist line; angled 10deg further from the pointer (-0.95 rad)
+          {
+            base: [wrist + 21, -26],
+            dir: -0.95 - (10 * Math.PI) / 180,
+            len: 0.7,
+            w: 22,
+            curl: 1.15,
+          },
+        ].map((f) => ({
+          ...f,
+          len: f.len * MIDDLE_LEN,
+          x0: f.base ? f.base[0] : palm.x + Math.cos(f.a) * palm.rx * 0.75,
+          y0: f.base ? f.base[1] : 4 + Math.sin(f.a) * palm.ry * 0.85,
+          d0: f.dir + (rnd() - 0.5) * (f.aim ? 0 : 0.08),
+          curl: f.curl * (0.92 + rnd() * 0.16),
+        }));
+        const fingersAt = (amount) =>
+          fingerDefs.map((f) => {
+            let x = f.x0,
+              y = f.y0,
+              d = f.d0;
+            const pts = [[x, fy(y)]];
+            for (let i = 1; i <= SEGS; i++) {
+              d += (amount * f.curl * i) / wsum; // curl tightens toward the tip
+              x += (Math.cos(d) * f.len) / SEGS;
+              y += (Math.sin(d) * f.len) / SEGS;
+              pts.push([x, fy(y)]);
+            }
+            return { ...f, pts };
+          });
+        const sketchSeed = s; // jitter restarts from here on every redraw so the linework doesn't boil
+        let tips = []; // fingertip points (canvas px) for the current curl; thumb last
+
+        function draw(amount) {
+          s = sketchSeed;
+          const fingers = fingersAt(amount);
+          tips = fingers.map((f) => {
+            const n = f.pts.length;
+            const [x1, y1] = f.pts[n - 1],
+              [x0, y0] = f.pts[n - 2];
+            const l = Math.hypot(x1 - x0, y1 - y0) || 1;
+            // just inside the rounded end of the finger
+            return [x1 + ((x1 - x0) / l) * f.w * 0.4, y1 + ((y1 - y0) / l) * f.w * 0.4];
+          });
+          g.globalCompositeOperation = "source-over";
+          g.globalAlpha = 1;
+          g.clearRect(0, 0, W, H);
+
+          const j = (jit) => (rnd() - 0.5) * jit;
+          const armPalm = (grow, style, jit) => {
+            g.fillStyle = g.strokeStyle = style;
+            g.lineJoin = g.lineCap = "round";
+            g.beginPath();
+            top.forEach(([x, y], i) =>
+              i ? g.lineTo(x + j(jit), y + j(jit)) : g.moveTo(x, y),
+            );
+            for (let i = bot.length - 1; i >= 0; i--)
+              g.lineTo(bot[i][0] + j(jit), bot[i][1] + j(jit));
+            g.closePath();
+            g.lineWidth = grow * 2 + 0.01;
+            g.fill();
+            g.stroke();
+            g.beginPath();
+            g.ellipse(
+              palm.x + j(jit),
+              palm.y + j(jit),
+              palm.rx + grow,
+              palm.ry + grow,
+              0,
+              0,
+              Math.PI * 2,
+            );
+            g.fill();
+          };
+          const finger = (f, grow, style, jit) => {
+            g.strokeStyle = style;
+            g.lineJoin = g.lineCap = "round";
+            g.lineWidth = f.w + grow * 2;
+            g.beginPath();
+            f.pts.forEach(([x, y], i) =>
+              i ? g.lineTo(x + j(jit), y + j(jit)) : g.moveTo(x, y),
+            );
+            g.stroke();
+          };
+          const sketchy = (fn) => {
+            for (let pass = 0; pass < 2; pass++) {
+              g.globalAlpha = 0.55;
+              fn(2, "#1b1a1a", 2.5);
+            }
+            g.globalAlpha = 1;
+            fn(0, "#f3f0ea", 0);
+          };
+
+          // drop shadow for the whole silhouette
+          g.save();
+          g.shadowColor = "rgba(0,0,0,0.45)";
+          g.shadowBlur = 14;
+          g.shadowOffsetY = 6;
+          armPalm(2.5, "#1b1a1a", 0);
+          for (const f of fingers) finger(f, 2.5, "#1b1a1a", 0);
+          g.restore();
+
+          // arm and palm, then each finger outlined on its own so overlaps stay legible
+          sketchy(armPalm);
+          for (const f of fingers)
+            sketchy((grow, style, jit) => finger(f, grow, style, jit));
+          // clean the finger-base outlines off the palm
+          g.fillStyle = "#f3f0ea";
+          g.beginPath();
+          g.ellipse(
+            palm.x - 6,
+            palm.y,
+            palm.rx - 14,
+            palm.ry - 12,
+            0,
+            0,
+            Math.PI * 2,
+          );
+          g.fill();
+
+          // sketch hatching and knuckle creases
+          g.strokeStyle = "rgba(27,26,26,0.45)";
+          g.lineWidth = 1.2;
+          for (let i = 0; i < 26; i++) {
+            const x = palm.x - 40 + rnd() * 70,
+              y = palm.y + (rnd() - 0.5) * 56;
+            g.beginPath();
+            g.moveTo(x, y);
+            g.lineTo(x + 10 + rnd() * 18, y + (rnd() - 0.5) * 14);
+            g.stroke();
+          }
+          for (const f of fingers) {
+            for (const k of [4, 7]) {
+              const [x0, y0] = f.pts[k - 1],
+                [x1, y1] = f.pts[k + 1];
+              const l = Math.hypot(x1 - x0, y1 - y0),
+                nx = -(y1 - y0) / l,
+                ny = (x1 - x0) / l;
+              const [x, y] = f.pts[k];
+              g.beginPath();
+              g.moveTo(x - nx * f.w * 0.35, y - ny * f.w * 0.35);
+              g.lineTo(x + nx * f.w * 0.35, y + ny * f.w * 0.35);
+              g.stroke();
+            }
+          }
+
+          // fade the arm into the drain at the pivot
+          g.globalCompositeOperation = "destination-out";
+          const fade = g.createLinearGradient(0, 0, 150, 0);
+          fade.addColorStop(0, "rgba(0,0,0,1)");
+          fade.addColorStop(1, "rgba(0,0,0,0)");
+          g.fillStyle = fade;
+          g.fillRect(0, 0, 150, H);
+          g.globalCompositeOperation = "source-over";
+          tex.needsUpdate = true;
+        }
+
+        const tex = new THREE.CanvasTexture(cv);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+        // Farthest fingertip at full stretch (incl. outline), as a fraction of arm length.
+        // Arm length is set from this, so the reach settings describe the fully extended hand.
+        s = sketchSeed;
+        tex.userData.reachU =
+          Math.max(
+            ...fingersAt(0).flatMap((f) => f.pts.map(([x]) => x + f.w / 2 + 3)),
+          ) / W;
+        const arm = { tex, draw, curl: -1, getTips: () => tips };
+        arm.setCurl = (c) => {
+          const q = Math.round(c * 200) / 200; // skip redraws for imperceptible changes
+          if (q !== arm.curl) {
+            arm.curl = q;
+            draw(q);
+          }
+        };
+        arm.setCurl(1);
+        return arm;
+      }
+
+      // Each hand carries both mirror images so its thumb can face the other hand.
+      // Unflipped: thumb on the counterclockwise side. Flipped: clockwise side.
+      const ARM_SPLIT = 0.6; // forearm/hand boundary along the arm texture (wrist is at 0.66)
+      function makeHand(seed) {
+        // Arm quad split at ARM_SPLIT: the forearm segment [0, ARM_SPLIT] can shorten
+        // (texture compresses) while the hand segment keeps its shape. Pivot at x = 0.
+        const geo = new THREE.BufferGeometry();
+        const U = ARM_SPLIT,
+          hh = 0.125;
+        geo.setAttribute(
+          "position",
+          new THREE.Float32BufferAttribute(
+            [0, -hh, 0, U, -hh, 0, 1, -hh, 0, 0, hh, 0, U, hh, 0, 1, hh, 0],
+            3,
+          ),
+        );
+        geo.setAttribute(
+          "uv",
+          new THREE.Float32BufferAttribute(
+            [0, 0, U, 0, 1, 0, 0, 1, U, 1, 1, 1],
+            2,
+          ),
+        );
+        geo.setIndex([0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4]);
+        const arms = { ccw: makeArm(false, seed), cw: makeArm(true, seed) };
+        const mesh = new THREE.Mesh(
+          geo,
+          new THREE.MeshBasicMaterial({
+            ...noDepth,
+            map: arms.ccw.tex,
+            transparent: true,
+          }),
+        );
+        mesh.userData.arms = arms;
+        mesh.userData.arm = arms.ccw;
+        mesh.renderOrder = 10;
+        scene.add(mesh);
+        return mesh;
+      }
+      const hourHand = makeHand(9173);
+      const minuteHand = makeHand(4421);
+
+      // Point the thumb toward the other hand (shorter way around the dial).
+      function setThumbSide(mesh, angle, otherAngle) {
+        const TAU = Math.PI * 2;
+        const d = (((otherAngle - angle) % TAU) + TAU) % TAU; // clockwise distance to the other hand
+        const arm =
+          d > 0 && d < Math.PI ? mesh.userData.arms.cw : mesh.userData.arms.ccw;
+        mesh.userData.arm = arm;
+        if (mesh.material.map !== arm.tex) mesh.material.map = arm.tex;
+      }
+
+      // Finger struggle, from the moment the hands land (popEnd) until struggleEnd.
+      // Each cycle: grip (fixed, slow) -> hold (variable) -> stretch (fixed, quick).
+      // Cycle lengths shrink like an arithmetic series N, N-1, ..., 1 (sum N(N+1)/2;
+      // N = 10 gives 55), scaled to fit the window. Grip and stretch take a set time,
+      // so the shrinking comes out of the hold: long holds early, frantic regrabs late.
+      // While gripping and holding, the hand slides slowly toward the drain (losing its
+      // grip); the stretch lunges it back out to the rim. The last cycle grips and holds
+      // through the drop.
+      // Returns curl (0 straight .. 1 full grip) and slide (forearm shortening, fraction of arm length).
+      const smooth = (x) => x * x * (3 - 2 * x);
+      const easeOutCubic = (x) => 1 - (1 - x) ** 3;
+      // Finale step for one hand starting at `start` from a clench at slide `from`:
+      // snap open and lunge out, clench, then (scratch) drag in or (grab) hold at full reach.
+      function finaleStep(t, start, from, kind) {
+        const u = t - start,
+          o = P.finaleOpen,
+          c = P.finaleClench,
+          d = P.finaleDragTime;
+        if (u < o) {
+          const q = easeOutCubic(u / o);
+          return { curl: 1 - q, slide: from * (1 - q), phase: "stretch" };
+        }
+        if (u < o + c) return { curl: smooth((u - o) / c), slide: 0, phase: "grip" };
+        if (kind === "grab") return { curl: 1, slide: 0, phase: "lock" };
+        if (u < o + c + d)
+          return { curl: 1, slide: P.finaleDrag * smooth((u - o - c) / d), phase: "grip" };
+        return { curl: 1, slide: P.finaleDrag, phase: "lock" };
+      }
+
+      // hand: "minute" or "hour" (they only differ in the finale)
+      function struggle(t, hand) {
+        const t0 = P.popStart + P.gripLead * (P.popEnd - P.popStart),
+          t1 = P.struggleEnd;
+        if (t < t0) return { curl: 0, slide: 0, phase: "pre" }; // emerges and lands fully stretched
+        if (t >= t1) {
+          // last cycle's clench, held while the hands sink...
+          let st = { curl: 1, slide: P.slipLast, phase: "lock" };
+          if (P.finale) {
+            // ...then the finale: a scratch round and a grab-and-hold round, each with the
+            // hour hand trailing the minute hand by finaleLag so their motions overlap
+            const lag = hand === "minute" ? 0 : P.finaleLag;
+            const scratchAt = t1 + lag,
+              grabAt = scratchAt + P.finaleRoundGap;
+            if (t >= grabAt) st = finaleStep(t, grabAt, P.finaleDrag, "grab");
+            else if (t >= scratchAt) st = finaleStep(t, scratchAt, P.slipLast, "scratch");
+          }
+          return st;
+        }
+        const N = Math.max(1, Math.round(P.struggleCycles));
+        const unit = (t1 - t0) / ((N * (N + 1)) / 2);
+        let start = t0;
+        for (let i = 0; i < N; i++) {
+          const dur = (N - i) * unit;
+          if (t >= start + dur) {
+            start += dur;
+            continue;
+          }
+          const last = i === N - 1;
+          const amt =
+            P.slipFirst +
+            (P.slipLast - P.slipFirst) * (N > 1 ? i / (N - 1) : 1); // this cycle's slip
+          // short cycles speed up grip and stretch so the hold never drops below minHold
+          const k = Math.max(
+            0.05,
+            Math.min(
+              1,
+              (dur - P.minHold) / (P.gripTime + (last ? 0 : P.stretchTime)),
+            ),
+          );
+          const gT = P.gripTime * k,
+            sT = last ? 0 : P.stretchTime * k;
+          const holdEnd = dur - sT; // grip + hold
+          const u = t - start;
+          if (u < holdEnd) {
+            // steady slip toward the drain
+            return {
+              curl: u < gT ? smooth(u / gT) : 1,
+              slide: amt * smooth(u / holdEnd),
+              phase: "grip", // gripping or holding: fingertips dragging in the sand
+            };
+          }
+          const q = easeOutCubic((u - holdEnd) / sT); // quick snap open and lunge back out
+          return { curl: 1 - q, slide: amt * (1 - q), phase: "stretch" };
+        }
+        return { curl: 1, slide: P.slipLast, phase: "lock" };
+      }
+
+      const easeOutBack = (x) => {
+        const c1 = 1.70158,
+          c3 = c1 + 1;
+        return 1 + c3 * (x - 1) ** 3 + c1 * (x - 1) ** 2;
+      };
+
+      // Pose for one hand at phase t: returns scale (0 = in the drain) and angle offset.
+      function handPose(t, time, off) {
+        let s = 0,
+          rot = 0;
+        if (t < P.popStart) {
+          s = 0;
+        } else if (t < P.popEnd) {
+          const k = (t - P.popStart) / Math.max(1e-3, P.popEnd - P.popStart);
+          s = easeOutBack(Math.min(1, k)); // rises straight out at the real time; fully extended at popEnd
+        } else if (t < P.dropStart) {
+          s = 1; // fixed length while out: only the grip slip changes reach
+        } else if (t < P.flushEnd) {
+          // sink into the drain together with the final flush
+          const k =
+            (t - P.dropStart) / Math.max(1e-3, P.flushEnd - P.dropStart);
+          s = 1 - Math.pow(k, P.dropEase); // slow start, accelerating like the falling sand
+          rot = -0.3 * k * k;
+        }
+        rot +=
+          P.sway *
+          (Math.sin(time * 1.1 + off) + 0.5 * Math.sin(time * 2.3 + off * 2));
+        return { s: Math.max(0, s), rot };
+      }
+
+      function disturbEnvelope(t, s) {
+        if (!P.handsDisturb) return 0;
+        let e = P.hangDisturb * Math.min(1, s);
+        if (t >= P.popStart && t < P.popEnd) {
+          e = Math.max(
+            e,
+            P.popDisturb *
+              Math.sin(
+                (Math.PI * (t - P.popStart)) /
+                  Math.max(1e-3, P.popEnd - P.popStart),
+              ),
+          );
+        }
+        if (t >= P.dropStart && t < P.flushEnd) {
+          e = Math.max(
+            e,
+            P.dropDisturb *
+              Math.sin(
+                (Math.PI * (t - P.dropStart)) /
+                  Math.max(1e-3, P.flushEnd - P.dropStart),
+              ),
+          );
+        }
+        return e;
+      }
+
+      function placeHand(mesh, clockAngle, reach, pose, slide, tipUniform) {
+        const len = (reach * SAND_R) / mesh.userData.arm.tex.userData.reachU; // arm length that puts the fingertips at `reach`
+        const a = clockAngle + pose.rot; // clockwise from 12
+        const dx = Math.sin(a),
+          dy = Math.cos(a);
+        const short = slide; // shorten the forearm; pivot and angle unchanged
+        const pos = mesh.geometry.attributes.position;
+        for (const i of [1, 4]) pos.setX(i, ARM_SPLIT - short);
+        for (const i of [2, 5]) pos.setX(i, 1 - short);
+        pos.needsUpdate = true;
+        mesh.visible = pose.s > 0.001;
+        mesh.rotation.z = Math.PI / 2 - a;
+        mesh.scale.setScalar(len * pose.s);
+        mesh.userData.xf = { short, scale: len * pose.s, rz: Math.PI / 2 - a };
+        tipUniform.value
+          .set(dx, dy)
+          .multiplyScalar(len * pose.s * (PALM_U - short));
+      }
+
+      // ---------------------------------------------------------------------------
+      // Fingertip drag. A displacement map over the sand, indexed by each grain's home
+      // position, stores how far the fingertips have dragged that grain. Each frame a
+      // full-map pass adds every fingertip's motion to the grains currently near its
+      // path (checked at home + displacement, so a grain caught under a dragging tip
+      // keeps getting pulled). Ping-ponged half-float targets; wiped at the refill.
+      // Dragging happens only in the fully gripped hold and through the locked sink:
+      // not while the fingers curl or stretch, and not during the pop.
+      // ---------------------------------------------------------------------------
+      const DISP = 512;
+      const MAX_TIPS = 10;
+      const dispRT = [0, 1].map(
+        () =>
+          new THREE.WebGLRenderTarget(DISP, DISP, {
+            type: THREE.HalfFloatType,
+            depthBuffer: false,
+          }),
+      );
+      let dispRead = 0;
+      const dispCam = new THREE.OrthographicCamera(-SAND_R, SAND_R, SAND_R, -SAND_R, -1, 1);
+      const dispMat = new THREE.ShaderMaterial({
+        ...noDepth,
+        blending: THREE.NoBlending,
+        uniforms: {
+          uPrev: U(null),
+          uSegs: U(Array.from({ length: MAX_TIPS }, () => new THREE.Vector4())),
+          uStr: U(new Array(MAX_TIPS).fill(0)),
+          uN: U(0),
+          uR: U(0.012),
+          uK: U(1),
+          uSandR: U(SAND_R),
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+        fragmentShader: /* glsl */ `
+          uniform sampler2D uPrev;
+          uniform vec4 uSegs[${MAX_TIPS}];   // fingertip moved from xy to zw this frame
+          uniform float uStr[${MAX_TIPS}];
+          uniform int uN;
+          uniform float uR, uK, uSandR;
+          varying vec2 vUv;
+          void main() {
+            vec2 D = texture2D(uPrev, vUv).rg;
+            vec2 cur = (vUv - 0.5) * 2.0 * uSandR + D;   // where this texel's grain is now
+            vec2 add = vec2(0.0);
+            for (int i = 0; i < ${MAX_TIPS}; i++) {
+              if (i >= uN) break;
+              vec2 a = uSegs[i].xy, ba = uSegs[i].zw - a, pa = cur - a;
+              float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-10), 0.0, 1.0);
+              float w = clamp(1.0 - length(pa - ba * h) / uR, 0.0, 1.0);
+              add += ba * w * w * uK * uStr[i];
+            }
+            gl_FragColor = vec4(D + add, 0.0, 1.0);
+          }`,
+      });
+      const dispScene = new THREE.Scene();
+      dispScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2 * SAND_R, 2 * SAND_R), dispMat));
+      grainUniforms.uDisp.value = dispRT[0].texture;
+      grainUniforms.uDispPrev.value = dispRT[0].texture;
+
+      // Fingertips of a placed hand in world space.
+      function fingertipsWorld(mesh) {
+        const xf = mesh.userData.xf;
+        const c = Math.cos(xf.rz),
+          sn = Math.sin(xf.rz);
+        return mesh.userData.arm.getTips().map(([px, py]) => {
+          const uu = px / 1024;
+          const lx = uu >= ARM_SPLIT ? uu - xf.short : (uu * (ARM_SPLIT - xf.short)) / ARM_SPLIT;
+          const ly = (0.5 - py / 256) * 0.25;
+          return [(lx * c - ly * sn) * xf.scale, (lx * sn + ly * c) * xf.scale];
+        });
+      }
+
+      const prevTips = new Map();
+      let dragPrevT = null;
+      function updateDrag(t, hands) {
+        const dtPhase = dragPrevT === null ? 0 : t - dragPrevT;
+        dragPrevT = t;
+        const gu = grainUniforms;
+        gu.uDispOn.value = P.drag ? 1 : 0;
+        gu.uDispInvDt.value = 0;
+        if (!P.drag || t >= P.refillStart || dtPhase < -1) {
+          // wiped at the refill (and on the minute wrap)
+          for (const rt of dispRT) {
+            renderer.setRenderTarget(rt);
+            renderer.clear();
+          }
+          renderer.setRenderTarget(null);
+          prevTips.clear();
+          gu.uDisp.value = gu.uDispPrev.value = dispRT[dispRead].texture;
+          return;
+        }
+        const segs = dispMat.uniforms.uSegs.value,
+          str = dispMat.uniforms.uStr.value;
+        let n = 0;
+        hands.forEach(({ mesh, s, st }, hi) => {
+          // only once the fingers are fully curled: the tips then move only with the
+          // arm's slip/drag, not along the curl of the fingers
+          const dragging = (st.phase === "grip" && st.curl >= 1) || st.phase === "lock";
+          const tips = fingertipsWorld(mesh);
+          tips.forEach(([x, y], k) => {
+            const key = hi * 5 + k;
+            const isThumb = k === tips.length - 1;
+            const on = dragging && s > 0.05 && (P.dragThumb || !isThumb);
+            const prev = prevTips.get(key);
+            if (on && prev && Math.hypot(x - prev[0], y - prev[1]) < 0.15) {
+              segs[n].set(prev[0], prev[1], x, y);
+              str[n] = Math.min(1, s);
+              n++;
+            }
+            prevTips.set(key, on ? [x, y] : null);
+          });
+        });
+        const prevTex = dispRT[dispRead].texture;
+        if (n) {
+          dispMat.uniforms.uN.value = n;
+          dispMat.uniforms.uR.value = P.dragRadius;
+          dispMat.uniforms.uK.value = P.dragStrength;
+          dispMat.uniforms.uPrev.value = prevTex;
+          dispRead = 1 - dispRead;
+          renderer.setRenderTarget(dispRT[dispRead]);
+          renderer.render(dispScene, dispCam);
+          renderer.setRenderTarget(null);
+          if (dtPhase > 0) gu.uDispInvDt.value = 1 / dtPhase;
+        }
+        gu.uDisp.value = dispRT[dispRead].texture;
+        gu.uDispPrev.value = n ? prevTex : dispRT[dispRead].texture;
+      }
+
+      // ---------------------------------------------------------------------------
+      // Controls
+      // ---------------------------------------------------------------------------
+      const gui = new GUI({ title: "Sand dial" });
+      const fClock = gui.addFolder("Clock");
+      fClock.add(P, "mode", ["live", "scrub", "fast"]);
+      fClock.add(P, "scrub", 0, 60, 0.01).name("scrub second");
+      fClock.add(P, "speed", 0.25, 20, 0.25).name("fast speed");
+      fClock
+        .add(view, "phase")
+        .name("phase (s)")
+        .decimals(2)
+        .listen()
+        .disable();
+      const fTime = gui.addFolder("Timeline (s)");
+      for (const k of [
+        "popStart",
+        "popEnd",
+        "drainStart",
+        "drainEnd",
+        "flushEnd",
+        "dropStart",
+        "refillStart",
+      ])
+        fTime.add(P, k, 0, 60, 0.1);
+      const fFlow = gui.addFolder("Flow");
+      const fNum = gui.addFolder("Numerals");
+      const refreshInk = () => {
+        computeInk(built.grain, built.ink);
+        grainGeo.getAttribute("aInk").needsUpdate = true;
+      };
+      fNum.add(P, "numSize", 0.08, 0.35, 0.005).onFinishChange(refreshInk);
+      fNum.add(P, "numRadius", 0.4, 0.86, 0.005).onFinishChange(refreshInk);
+      fFlow.add(P, "outerBand", 0.3, 0.95, 0.01);
+      fFlow.add(P, "waveCurve", 0.3, 3, 0.05);
+      fFlow.add(P, "jitter", 0, 5, 0.05);
+      fFlow.add(P, "frontWobble", 0, 3, 0.05);
+      fFlow.add(P, "travel", 0.3, 5, 0.05);
+      fFlow.add(P, "swirl", -4, 4, 0.05);
+      fFlow.add(P, "creep", -1.5, 1.5, 0.01);
+      fFlow.add(P, "creepTime", 0, 15, 0.1);
+      const fLook = gui.addFolder("Look");
+      fLook.add(P, "grainScale", 0.3, 3, 0.01);
+      fLook.add(P, "streak", 0, 0.2, 0.001);
+      fLook.add(P, "centerDark", 0, 1, 0.01);
+      fLook.add(P, "falloff", 0.05, 1.5, 0.01);
+      fLook.addColor(P, "sand");
+      fLook.addColor(P, "ink");
+      const fHands = gui.addFolder("Hands");
+      fHands.add(P, "hourReach", 0.2, 1.1, 0.01);
+      fHands.add(P, "minuteReach", 0.2, 1.1, 0.01);
+      fHands.add(P, "sway", 0, 0.15, 0.001);
+      fHands.add(P, "minuteSnap").name("snap to minute");
+      fHands.add(P, "dropEase", 1, 8, 0.1).name("drop ease-in");
+      fHands.add(P, "struggleCycles", 1, 20, 1).name("grip cycles");
+      fHands.add(P, "struggleEnd", 0, 60, 0.1).name("grip locks at");
+      fHands.add(P, "gripTime", 0.1, 3, 0.05).name("grip time (s)");
+      fHands.add(P, "gripLead", 0, 1, 0.01).name("grip starts (pop %)");
+      fHands.add(P, "stretchTime", 0.05, 1.5, 0.05).name("stretch time (s)");
+      fHands.add(P, "slipFirst", 0, 0.3, 0.005).name("slip, first cycle");
+      fHands.add(P, "slipLast", 0, 0.3, 0.005).name("slip, last cycle");
+      fHands.add(P, "minHold", 0, 1, 0.01).name("min hold (s)");
+      fHands.add(P, "finale").name("staggered finale");
+      fHands.add(P, "finaleLag", 0, 0.5, 0.01).name("finale hour lag (s)");
+      fHands.add(P, "finaleRoundGap", 0.3, 1.5, 0.05).name("finale round gap (s)");
+      fHands.add(P, "finaleDrag", 0, 0.3, 0.005).name("finale scratch drag");
+      fHands.add(P, "handsDisturb").name("push sand");
+      fHands.add(P, "popDisturb", 0, 3, 0.01);
+      fHands.add(P, "hangDisturb", 0, 3, 0.01);
+      fHands.add(P, "dropDisturb", 0, 3, 0.01);
+      fHands.add(P, "disturbRadius", 0.01, 0.25, 0.001);
+      const fDrag = gui.addFolder("Fingertip drag");
+      fDrag.add(P, "drag").name("fingertips drag sand");
+      fDrag.add(P, "dragThumb").name("thumb drags too");
+      fDrag.add(P, "dragRadius", 0.003, 0.05, 0.001).name("drag radius");
+      fDrag.add(P, "dragStrength", 0, 2, 0.01).name("drag strength");
+      for (const f of [fFlow, fLook, fHands]) f.close();
+      let guiVisible = !qs.has("clean");
+      gui.show(guiVisible);
+      document.getElementById("hint").hidden = qs.has("clean");
+      addEventListener("keydown", (e) => {
+        if (e.key === "g" || e.key === "G")
+          gui.show((guiVisible = !guiVisible));
+      });
+
+      // ---------------------------------------------------------------------------
+      // Frame loop
+      // ---------------------------------------------------------------------------
+      function resize() {
+        const w = innerWidth,
+          h = innerHeight,
+          v = 2.3,
+          a = w / h;
+        renderer.setSize(w, h);
+        const hw = a >= 1 ? (v / 2) * a : v / 2,
+          hh = a >= 1 ? v / 2 : v / 2 / a;
+        Object.assign(camera, { left: -hw, right: hw, top: hh, bottom: -hh });
+        camera.updateProjectionMatrix();
+        starsMat.uniforms.uRes.value.set(
+          w * renderer.getPixelRatio(),
+          h * renderer.getPixelRatio(),
+        );
+      }
+      addEventListener("resize", resize);
+      resize();
+
+      const hexVec = (hex, v) => {
+        const n = parseInt(hex.slice(1), 16);
+        return v.set(
+          ((n >> 16) & 255) / 255,
+          ((n >> 8) & 255) / 255,
+          (n & 255) / 255,
+        );
+      };
+
+      let simT = 0,
+        last = performance.now();
+      const baseSize = 1.35 * built.spacing;
+
+      function frame(now) {
+        const dt = Math.min(0.1, (now - last) / 1000);
+        last = now;
+        const time = now / 1000;
+        const date = new Date();
+
+        let t;
+        if (P.mode === "live")
+          t = date.getSeconds() + date.getMilliseconds() / 1000;
+        else if (P.mode === "scrub") t = P.scrub;
+        else t = simT = (simT + dt * P.speed) % 60;
+        view.phase = t;
+
+        const m = date.getMinutes() + (P.minuteSnap ? 0 : t / 60);
+        const h = (date.getHours() % 12) + m / 60;
+
+        const u = grainUniforms;
+        u.uT.value = t;
+        u.uDrainStart.value = P.drainStart;
+        u.uDrainEnd.value = P.drainEnd;
+        u.uFlushEnd.value = P.flushEnd;
+        u.uRefillStart.value = P.refillStart;
+        u.uOuterBand.value = P.outerBand;
+        u.uWaveCurve.value = P.waveCurve;
+        u.uJitter.value = P.jitter;
+        u.uWobble.value = P.frontWobble;
+        u.uTravel.value = P.travel;
+        u.uSwirl.value = P.swirl;
+        u.uCreep.value = P.creep;
+        u.uCreepTime.value = P.creepTime;
+        u.uGrainSize.value = baseSize * P.grainScale;
+        u.uStreak.value = P.streak;
+        u.uCenterDark.value = P.centerDark;
+        u.uFalloff.value = P.falloff;
+        hexVec(P.sand, u.uSand.value);
+        hexVec(P.ink, u.uInk.value);
+        u.uDistRad.value = P.disturbRadius;
+
+        const hp = handPose(t, time, 0.0);
+        const mp = handPose(t, time, 2.1);
+        const hourA = (h / 12) * Math.PI * 2,
+          minA = (m / 60) * Math.PI * 2;
+        setThumbSide(hourHand, hourA, minA);
+        setThumbSide(minuteHand, minA, hourA);
+        const stH = struggle(t, "hour"),
+          stM = struggle(t, "minute");
+        hourHand.userData.arm.setCurl(stH.curl);
+        minuteHand.userData.arm.setCurl(stM.curl);
+        placeHand(hourHand, hourA, P.hourReach, hp, stH.slide, u.uTip0);
+        placeHand(minuteHand, minA, P.minuteReach, mp, stM.slide, u.uTip1);
+        u.uDist0.value = disturbEnvelope(t, hp.s);
+        u.uDist1.value = disturbEnvelope(t, mp.s);
+
+        updateDrag(
+          t,
+          [
+            { mesh: hourHand, s: hp.s, st: stH },
+            { mesh: minuteHand, s: mp.s, st: stM },
+          ],
+        );
+
+        starsMat.uniforms.uTime.value = time;
+        renderer.render(scene, camera);
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+    </script>
+  </body>
+</html>
